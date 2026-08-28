@@ -7,11 +7,13 @@ import (
 	"data-migrate/internal/dialect"
 )
 
-func TestBuildInsertMySQL(t *testing.T) {
+func TestBuildBatchInsertSingleRowMySQL(t *testing.T) {
 	d, _ := dialect.For("mysql")
-	row := map[string]any{"username": "john_doe", "email": "john@example.com", "age": 25}
+	rows := []map[string]any{
+		{"username": "john_doe", "email": "john@example.com", "age": 25},
+	}
 
-	query, values, err := BuildInsert(d, "users", row)
+	query, values, err := BuildBatchInsert(d, "users", rows)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,42 +27,85 @@ func TestBuildInsertMySQL(t *testing.T) {
 	}
 }
 
-func TestBuildInsertPostgresPlaceholders(t *testing.T) {
-	d, _ := dialect.For("postgres")
-	row := map[string]any{"a": 1, "b": 2, "c": 3}
+func TestBuildBatchInsertMultiRowMySQL(t *testing.T) {
+	d, _ := dialect.For("mysql")
+	rows := []map[string]any{
+		{"username": "john_doe", "age": 25},
+		{"username": "jane_smith", "age": 30},
+	}
 
-	query, _, err := BuildInsert(d, "t", row)
+	query, values, err := BuildBatchInsert(d, "users", rows)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	want := `INSERT INTO "t" ("a", "b", "c") VALUES ($1, $2, $3);`
+	want := "INSERT INTO `users` (`age`, `username`) VALUES (?, ?), (?, ?);"
+	if query != want {
+		t.Fatalf("got %q, want %q", query, want)
+	}
+	if !reflect.DeepEqual(values, []any{25, "john_doe", 30, "jane_smith"}) {
+		t.Fatalf("got values %v", values)
+	}
+}
+
+func TestBuildBatchInsertPostgresPlaceholdersAreGloballyIncrementing(t *testing.T) {
+	d, _ := dialect.For("postgres")
+	rows := []map[string]any{
+		{"a": 1, "b": 2},
+		{"a": 3, "b": 4},
+	}
+
+	query, _, err := BuildBatchInsert(d, "t", rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := `INSERT INTO "t" ("a", "b") VALUES ($1, $2), ($3, $4);`
 	if query != want {
 		t.Fatalf("got %q, want %q", query, want)
 	}
 }
 
-func TestBuildInsertRejectsInvalidTable(t *testing.T) {
+func TestBuildBatchInsertRejectsInvalidTable(t *testing.T) {
 	d, _ := dialect.For("mysql")
-	if _, _, err := BuildInsert(d, "users; DROP TABLE users;--", map[string]any{"a": 1}); err == nil {
+	rows := []map[string]any{{"a": 1}}
+	if _, _, err := BuildBatchInsert(d, "users; DROP TABLE users;--", rows); err == nil {
 		t.Fatal("expected malicious table name to be rejected")
 	}
 }
 
-func TestBuildInsertRejectsInvalidColumn(t *testing.T) {
+func TestBuildBatchInsertRejectsInvalidColumn(t *testing.T) {
 	d, _ := dialect.For("mysql")
-	row := map[string]any{"username; DROP TABLE users;--": "x"}
-	if _, _, err := BuildInsert(d, "users", row); err == nil {
+	rows := []map[string]any{{"username; DROP TABLE users;--": "x"}}
+	if _, _, err := BuildBatchInsert(d, "users", rows); err == nil {
 		t.Fatal("expected malicious column name to be rejected")
 	}
 }
 
-func TestBuildInsertDeterministicColumnOrder(t *testing.T) {
+func TestBuildBatchInsertRejectsMismatchedShape(t *testing.T) {
 	d, _ := dialect.For("mysql")
-	row := map[string]any{"z": 1, "a": 2, "m": 3}
+	rows := []map[string]any{
+		{"a": 1, "b": 2},
+		{"a": 3},
+	}
+	if _, _, err := BuildBatchInsert(d, "t", rows); err == nil {
+		t.Fatal("expected mismatched row shape to be rejected")
+	}
+}
+
+func TestBuildBatchInsertRejectsEmptyBatch(t *testing.T) {
+	d, _ := dialect.For("mysql")
+	if _, _, err := BuildBatchInsert(d, "t", nil); err == nil {
+		t.Fatal("expected empty batch to be rejected")
+	}
+}
+
+func TestBuildBatchInsertDeterministicColumnOrder(t *testing.T) {
+	d, _ := dialect.For("mysql")
+	rows := []map[string]any{{"z": 1, "a": 2, "m": 3}}
 
 	for i := 0; i < 10; i++ {
-		query, _, err := BuildInsert(d, "t", row)
+		query, _, err := BuildBatchInsert(d, "t", rows)
 		if err != nil {
 			t.Fatal(err)
 		}

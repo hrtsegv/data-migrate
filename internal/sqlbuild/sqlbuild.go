@@ -1,8 +1,9 @@
-// Package sqlbuild builds INSERT statements from a row map, using a
+// Package sqlbuild builds INSERT statements from row maps, using a
 // dialect.Dialect for identifier quoting and placeholder syntax.
 package sqlbuild
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -10,11 +11,20 @@ import (
 	"data-migrate/internal/dialect"
 )
 
-// BuildInsert builds an INSERT statement for the given table and row. Column
-// order is sorted for deterministic, reproducible output.
-func BuildInsert(d dialect.Dialect, table string, row map[string]any) (query string, values []any, err error) {
-	columns := make([]string, 0, len(row))
-	for k := range row {
+// BuildBatchInsert builds a single multi-row INSERT statement for table from
+// rows. Every row must have exactly the same set of keys (the shape of
+// rows[0]); callers are responsible for grouping rows by shape before
+// calling this, since mismatched rows in one INSERT would silently
+// misalign columns and values. Column order is sorted for deterministic,
+// reproducible SQL output. A single-row batch produces the same statement a
+// dedicated single-row INSERT builder would.
+func BuildBatchInsert(d dialect.Dialect, table string, rows []map[string]any) (query string, values []any, err error) {
+	if len(rows) == 0 {
+		return "", nil, errors.New("no rows to insert")
+	}
+
+	columns := make([]string, 0, len(rows[0]))
+	for k := range rows[0] {
 		columns = append(columns, k)
 	}
 	sort.Strings(columns)
@@ -23,25 +33,40 @@ func BuildInsert(d dialect.Dialect, table string, row map[string]any) (query str
 	if err != nil {
 		return "", nil, err
 	}
-
 	quotedColumns := make([]string, len(columns))
-	placeholders := make([]string, len(columns))
-	values = make([]any, len(columns))
 	for i, c := range columns {
 		qc, err := d.QuoteIdentifier(c)
 		if err != nil {
 			return "", nil, err
 		}
 		quotedColumns[i] = qc
-		placeholders[i] = d.Placeholder(i + 1)
-		values[i] = row[c]
+	}
+
+	values = make([]any, 0, len(rows)*len(columns))
+	tuples := make([]string, len(rows))
+	placeholderIndex := 1
+	for ri, row := range rows {
+		if len(row) != len(columns) {
+			return "", nil, fmt.Errorf("row %d has %d column(s), want %d matching the rest of the batch", ri, len(row), len(columns))
+		}
+		placeholders := make([]string, len(columns))
+		for ci, c := range columns {
+			v, ok := row[c]
+			if !ok {
+				return "", nil, fmt.Errorf("row %d is missing column %q present in the rest of the batch", ri, c)
+			}
+			placeholders[ci] = d.Placeholder(placeholderIndex)
+			placeholderIndex++
+			values = append(values, v)
+		}
+		tuples[ri] = "(" + strings.Join(placeholders, ", ") + ")"
 	}
 
 	query = fmt.Sprintf(
-		"INSERT INTO %s (%s) VALUES (%s);",
+		"INSERT INTO %s (%s) VALUES %s;",
 		quotedTable,
 		strings.Join(quotedColumns, ", "),
-		strings.Join(placeholders, ", "),
+		strings.Join(tuples, ", "),
 	)
 	return query, values, nil
 }
