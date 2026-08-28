@@ -70,3 +70,65 @@ func TestSQLiteQuoting(t *testing.T) {
 		t.Fatalf("Placeholder(1) = %q, want ?", got)
 	}
 }
+
+func TestMySQLUpsertClauseIgnoresConflictColumns(t *testing.T) {
+	d, _ := For("mysql")
+	clause, err := d.UpsertClause([]string{"age", "username"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ON DUPLICATE KEY UPDATE `age` = VALUES(`age`), `username` = VALUES(`username`)"
+	if clause != want {
+		t.Fatalf("got %q, want %q", clause, want)
+	}
+}
+
+func TestPostgresUpsertClauseRequiresConflictColumns(t *testing.T) {
+	d, _ := For("postgres")
+	if _, err := d.UpsertClause([]string{"a", "b"}, nil); err == nil {
+		t.Fatal("expected error when -conflict-columns is empty")
+	}
+}
+
+func TestPostgresUpsertClause(t *testing.T) {
+	d, _ := For("postgres")
+	clause, err := d.UpsertClause([]string{"age", "email", "username"}, []string{"username"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `ON CONFLICT ("username") DO UPDATE SET "age" = excluded."age", "email" = excluded."email"`
+	if clause != want {
+		t.Fatalf("got %q, want %q", clause, want)
+	}
+}
+
+func TestPostgresUpsertClauseAllColumnsConflictTarget(t *testing.T) {
+	d, _ := For("postgres")
+	clause, err := d.UpsertClause([]string{"username"}, []string{"username"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `ON CONFLICT ("username") DO NOTHING`
+	if clause != want {
+		t.Fatalf("got %q, want %q", clause, want)
+	}
+}
+
+func TestSQLiteUpsertClauseRequiresConflictColumns(t *testing.T) {
+	d, _ := For("sqlite")
+	if _, err := d.UpsertClause([]string{"a", "b"}, nil); err == nil {
+		t.Fatal("expected error when -conflict-columns is empty")
+	}
+}
+
+func TestSQLiteUpsertClause(t *testing.T) {
+	d, _ := For("sqlite")
+	clause, err := d.UpsertClause([]string{"age", "username"}, []string{"username"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `ON CONFLICT ("username") DO UPDATE SET "age" = excluded."age"`
+	if clause != want {
+		t.Fatalf("got %q, want %q", clause, want)
+	}
+}
