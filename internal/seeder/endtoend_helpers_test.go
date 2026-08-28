@@ -29,7 +29,9 @@ func runEndToEnd(t *testing.T, driver, dsn string, schema []string) {
 	}
 	t.Cleanup(func() {
 		for _, table := range []string{"orders", "products", "users"} {
-			database.Exec("DROP TABLE IF EXISTS " + table)
+			// Best-effort teardown; a failure here doesn't affect the test
+			// result and the next run's CREATE TABLE would surface it anyway.
+			_, _ = database.Exec("DROP TABLE IF EXISTS " + table)
 		}
 	})
 
