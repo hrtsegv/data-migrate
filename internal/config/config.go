@@ -7,14 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Config holds the fully-parsed, validated CLI configuration.
 type Config struct {
-	Driver string
-	DSN    string
-	Path   string
-	UseTx  bool
+	Driver    string
+	DSN       string
+	Path      string
+	UseTx     bool
+	BatchSize int
+	// Timeout bounds the whole seeding operation. Zero means no timeout.
+	Timeout time.Duration
 }
 
 var validDrivers = map[string]bool{
@@ -34,6 +38,8 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	dsn := fs.String("dsn", "", "data source name, e.g. root:toor@tcp(localhost:3306)/mysqldb")
 	path := fs.String("path", "", "path to the json file (or directory of *.db.json files) to insert into the database")
 	useTx := fs.Bool("tx", true, "use a transaction to insert into the database")
+	batchSize := fs.Int("batch-size", 500, "max rows per multi-row INSERT statement")
+	timeout := fs.Duration("timeout", 0, "overall timeout for the seeding operation, e.g. 30s, 5m (0 means no timeout)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -48,5 +54,16 @@ func Parse(args []string, output io.Writer) (Config, error) {
 		return Config{}, fmt.Errorf("unsupported -driver %q: must be mysql, postgres, or sqlite", *driver)
 	}
 
-	return Config{Driver: *driver, DSN: *dsn, Path: *path, UseTx: *useTx}, nil
+	if *batchSize <= 0 {
+		return Config{}, fmt.Errorf("invalid -batch-size %d: must be positive", *batchSize)
+	}
+
+	return Config{
+		Driver:    *driver,
+		DSN:       *dsn,
+		Path:      *path,
+		UseTx:     *useTx,
+		BatchSize: *batchSize,
+		Timeout:   *timeout,
+	}, nil
 }

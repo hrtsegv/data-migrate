@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,5 +45,13 @@ func run(cfg config.Config) error {
 	}
 	defer database.Close()
 
-	return seeder.Run(seeder.Options{UseTx: cfg.UseTx}, dia, database, cfg.Path)
+	ctx := context.Background()
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+
+	opts := seeder.Options{UseTx: cfg.UseTx, BatchSize: cfg.BatchSize}
+	return seeder.Run(ctx, opts, dia, database, cfg.Path)
 }

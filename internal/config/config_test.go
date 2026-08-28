@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"testing"
+	"time"
 )
 
 func TestParseValid(t *testing.T) {
@@ -14,6 +15,31 @@ func TestParseValid(t *testing.T) {
 	}
 	if cfg.Driver != "mysql" || cfg.DSN == "" || cfg.Path == "" || !cfg.UseTx {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if cfg.BatchSize != 500 {
+		t.Fatalf("BatchSize = %d, want default 500", cfg.BatchSize)
+	}
+	if cfg.Timeout != 0 {
+		t.Fatalf("Timeout = %v, want default 0", cfg.Timeout)
+	}
+}
+
+func TestParseBatchSizeAndTimeout(t *testing.T) {
+	cfg, err := Parse([]string{"-dsn", "x", "-path", "y", "-batch-size", "50", "-timeout", "30s"}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BatchSize != 50 {
+		t.Fatalf("BatchSize = %d, want 50", cfg.BatchSize)
+	}
+	if cfg.Timeout != 30*time.Second {
+		t.Fatalf("Timeout = %v, want 30s", cfg.Timeout)
+	}
+}
+
+func TestParseInvalidBatchSize(t *testing.T) {
+	if _, err := Parse([]string{"-dsn", "x", "-path", "y", "-batch-size", "0"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for non-positive -batch-size")
 	}
 }
 
