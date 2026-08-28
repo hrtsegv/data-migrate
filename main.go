@@ -90,7 +90,7 @@ func main() {
 					err = insert(query, values...)
 				}
 				if err != nil {
-					fmt.Println("error:", err)
+					fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
 					if useTx {
 						tx.Rollback()
 						os.Exit(1)
