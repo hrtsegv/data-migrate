@@ -11,6 +11,17 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
+		os.Exit(1)
+	}
+	fmt.Println("insertion completed!")
+}
+
+// run performs the seeding and returns an error instead of calling os.Exit,
+// so callers (main) can let deferred cleanup (db.Close, tx.Rollback) run
+// before the process exits.
+func run() error {
 	defer db.Close()
 
 	var tx *sql.Tx
@@ -18,25 +29,21 @@ func main() {
 		var err error
 		tx, err = db.Begin()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: starting transaction: %s\n", err.Error())
-			os.Exit(1)
+			return fmt.Errorf("starting transaction: %w", err)
 		}
 		defer tx.Rollback()
 	}
 
 	isdir, err := isDir(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-		os.Exit(1)
+		return err
 	}
 
 	var files []string
-
 	if isdir {
 		files, err = filesInDir(path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-			os.Exit(1)
+			return err
 		}
 	} else {
 		files = []string{path}
@@ -45,72 +52,68 @@ func main() {
 	for _, file := range files {
 		data, err := openAndReadFile(file)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-			os.Exit(1)
+			return err
 		}
 		m := orderedmap.New[string, any]()
-		err = json.Unmarshal(data, &m)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-			os.Exit(1)
+		if err := json.Unmarshal(data, &m); err != nil {
+			return err
 		}
 
 		for pair := m.Oldest(); pair != nil; pair = pair.Next() {
 			switch d := pair.Value.(type) {
 			case []any:
 				for _, obj := range d {
-					switch v := obj.(type) {
-					case map[string]any:
-						query, values := buildSQLInsertQueryFromMap(v, pair.Key)
-						if useTx {
-							err = txInsert(tx, query, values...)
-						} else {
-							err = insert(query, values...)
+					v, ok := obj.(map[string]any)
+					if !ok {
+						if err := reportOrAbort(fmt.Errorf("unsupported type %T", obj)); err != nil {
+							return err
 						}
-						if err != nil {
-							fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-							if useTx {
-								tx.Rollback()
-								os.Exit(1)
-							}
-						}
-					default:
-						fmt.Fprintf(os.Stderr, "error: %s\n", "unsupported type")
-						if useTx {
-							tx.Rollback()
-							os.Exit(1)
+						continue
+					}
+					if err := insertRow(tx, v, pair.Key); err != nil {
+						if err := reportOrAbort(err); err != nil {
+							return err
 						}
 					}
 				}
 			case map[string]any:
-				query, values := buildSQLInsertQueryFromMap(d, pair.Key)
-				if useTx {
-					err = txInsert(tx, query, values...)
-				} else {
-					err = insert(query, values...)
-				}
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-					if useTx {
-						tx.Rollback()
-						os.Exit(1)
+				if err := insertRow(tx, d, pair.Key); err != nil {
+					if err := reportOrAbort(err); err != nil {
+						return err
 					}
 				}
 			default:
-				fmt.Fprintf(os.Stderr, "unsupported type: %T, values for table names should be object or array of objects.\n", d)
-				if useTx {
-					tx.Rollback()
-					os.Exit(1)
+				err := fmt.Errorf("unsupported type: %T, values for table names should be object or array of objects", d)
+				if err := reportOrAbort(err); err != nil {
+					return err
 				}
 			}
 		}
 	}
+
 	if useTx {
-		err = tx.Commit()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
-			os.Exit(1)
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("committing transaction: %w", err)
 		}
 	}
-	fmt.Println("insertion completed!")
+	return nil
+}
+
+func insertRow(tx *sql.Tx, row map[string]any, table string) error {
+	query, values := buildSQLInsertQueryFromMap(row, table)
+	if useTx {
+		return txInsert(tx, query, values...)
+	}
+	return insert(query, values...)
+}
+
+// reportOrAbort implements the tool's error policy: without a transaction,
+// row errors are logged and seeding continues; with a transaction, any row
+// error aborts the whole run so the transaction can be rolled back.
+func reportOrAbort(err error) error {
+	if useTx {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
+	return nil
 }
