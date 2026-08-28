@@ -70,3 +70,27 @@ func BuildBatchInsert(d dialect.Dialect, table string, rows []map[string]any) (q
 	)
 	return query, values, nil
 }
+
+// BuildBatchUpsert builds the same statement as BuildBatchInsert, with the
+// dialect's upsert clause appended so a conflicting row is updated (or, for
+// dialects that support it, silently skipped) instead of erroring.
+func BuildBatchUpsert(d dialect.Dialect, table string, rows []map[string]any, conflictColumns []string) (query string, values []any, err error) {
+	query, values, err = BuildBatchInsert(d, table, rows)
+	if err != nil {
+		return "", nil, err
+	}
+
+	columns := make([]string, 0, len(rows[0]))
+	for k := range rows[0] {
+		columns = append(columns, k)
+	}
+	sort.Strings(columns)
+
+	upsertClause, err := d.UpsertClause(columns, conflictColumns)
+	if err != nil {
+		return "", nil, err
+	}
+
+	query = strings.TrimSuffix(query, ";") + " " + upsertClause + ";"
+	return query, values, nil
+}

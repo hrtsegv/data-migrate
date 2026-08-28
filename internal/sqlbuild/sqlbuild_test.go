@@ -100,6 +100,45 @@ func TestBuildBatchInsertRejectsEmptyBatch(t *testing.T) {
 	}
 }
 
+func TestBuildBatchUpsertMySQL(t *testing.T) {
+	d, _ := dialect.For("mysql")
+	rows := []map[string]any{{"username": "john_doe", "age": 25}}
+
+	query, values, err := BuildBatchUpsert(d, "users", rows, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "INSERT INTO `users` (`age`, `username`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `age` = VALUES(`age`), `username` = VALUES(`username`);"
+	if query != want {
+		t.Fatalf("got %q, want %q", query, want)
+	}
+	if !reflect.DeepEqual(values, []any{25, "john_doe"}) {
+		t.Fatalf("got values %v", values)
+	}
+}
+
+func TestBuildBatchUpsertPostgresRequiresConflictColumns(t *testing.T) {
+	d, _ := dialect.For("postgres")
+	rows := []map[string]any{{"username": "john_doe"}}
+	if _, _, err := BuildBatchUpsert(d, "users", rows, nil); err == nil {
+		t.Fatal("expected error when -conflict-columns is empty")
+	}
+}
+
+func TestBuildBatchUpsertPostgres(t *testing.T) {
+	d, _ := dialect.For("postgres")
+	rows := []map[string]any{{"username": "john_doe", "age": 25}}
+
+	query, _, err := BuildBatchUpsert(d, "users", rows, []string{"username"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `INSERT INTO "users" ("age", "username") VALUES ($1, $2) ON CONFLICT ("username") DO UPDATE SET "age" = excluded."age";`
+	if query != want {
+		t.Fatalf("got %q, want %q", query, want)
+	}
+}
+
 func TestBuildBatchInsertDeterministicColumnOrder(t *testing.T) {
 	d, _ := dialect.For("mysql")
 	rows := []map[string]any{{"z": 1, "a": 2, "m": 3}}
