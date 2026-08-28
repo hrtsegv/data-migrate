@@ -100,7 +100,10 @@ func run() error {
 }
 
 func insertRow(tx *sql.Tx, row map[string]any, table string) error {
-	query, values := buildSQLInsertQueryFromMap(row, table)
+	query, values, err := buildSQLInsertQueryFromMap(row, table)
+	if err != nil {
+		return err
+	}
 	if useTx {
 		return txInsert(tx, query, values...)
 	}
