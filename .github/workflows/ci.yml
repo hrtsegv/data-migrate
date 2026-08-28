@@ -58,6 +58,6 @@ jobs:
           DATA_MIGRATE_TEST_POSTGRES_DSN: "postgres://postgres:postgres@127.0.0.1:5432/data_migrate_test?sslmode=disable"
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
           version: v2.13.1
