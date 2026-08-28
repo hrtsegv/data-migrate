@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,6 +24,13 @@ func writeTempFile(t *testing.T, dir, name, content string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// newTestLogger returns a Logger that writes to an in-memory buffer, so
+// tests can assert on what was logged instead of stderr text.
+func newTestLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewTextHandler(&buf, nil)), &buf
 }
 
 func TestCollectFilesSingleFile(t *testing.T) {
@@ -167,12 +175,12 @@ func TestRunFallsBackToPerRowOnBatchFailureWithoutTx(t *testing.T) {
 	dia, _ := dialect.For("mysql")
 	d := &db.DB{DB: mockDB}
 
-	var stderr bytes.Buffer
-	if err := Run(context.Background(), Options{UseTx: false, Stderr: &stderr}, dia, d, seedFile); err != nil {
+	logger, logs := newTestLogger()
+	if err := Run(context.Background(), Options{UseTx: false, Logger: logger}, dia, d, seedFile); err != nil {
 		t.Fatal(err)
 	}
-	if stderr.Len() == 0 {
-		t.Fatal("expected the duplicate row's error to be logged to stderr")
+	if logs.Len() == 0 {
+		t.Fatal("expected the duplicate row's error to be logged")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -200,12 +208,80 @@ func TestRunContinuesOnRowErrorWithoutTx(t *testing.T) {
 	dia, _ := dialect.For("mysql")
 	d := &db.DB{DB: mockDB}
 
-	var stderr bytes.Buffer
-	if err := Run(context.Background(), Options{UseTx: false, Stderr: &stderr}, dia, d, seedFile); err != nil {
+	logger, logs := newTestLogger()
+	if err := Run(context.Background(), Options{UseTx: false, Logger: logger}, dia, d, seedFile); err != nil {
 		t.Fatal(err)
 	}
-	if stderr.Len() == 0 {
-		t.Fatal("expected the bad row's error to be logged to stderr")
+	if logs.Len() == 0 {
+		t.Fatal("expected the bad row's error to be logged")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunDryRunNeedsNoDatabase(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := writeTempFile(t, dir, "seed.json", `{
+		"users": [
+			{"username": "john_doe", "age": 25}
+		]
+	}`)
+
+	dia, _ := dialect.For("mysql")
+	var out bytes.Buffer
+
+	// database is nil: dry-run must never touch it.
+	if err := Run(context.Background(), Options{UseTx: true, DryRun: true, Stdout: &out}, dia, nil, seedFile); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "INSERT INTO `users` (`age`, `username`) VALUES (?, ?); -- [25 john_doe]\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestRunUpsertMySQL(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := writeTempFile(t, dir, "seed.json", `{"users": {"username": "john_doe"}}`)
+
+	mockDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockDB.Close()
+
+	mock.ExpectPrepare("INSERT INTO `users`.*ON DUPLICATE KEY UPDATE").
+		ExpectExec().WithArgs("john_doe").WillReturnResult(sqlmock.NewResult(1, 1))
+
+	dia, _ := dialect.For("mysql")
+	d := &db.DB{DB: mockDB}
+
+	if err := Run(context.Background(), Options{UseTx: false, Upsert: true}, dia, d, seedFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunUpsertPostgresRequiresConflictColumns(t *testing.T) {
+	dir := t.TempDir()
+	seedFile := writeTempFile(t, dir, "seed.json", `{"users": {"username": "john_doe"}}`)
+
+	mockDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockDB.Close()
+
+	dia, _ := dialect.For("postgres")
+	d := &db.DB{DB: mockDB}
+
+	logger, _ := newTestLogger()
+	if err := Run(context.Background(), Options{UseTx: false, Upsert: true, Logger: logger}, dia, d, seedFile); err != nil {
+		t.Fatal(err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

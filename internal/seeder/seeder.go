@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -25,16 +26,29 @@ const defaultBatchSize = 500
 // Options controls how seeding is performed.
 type Options struct {
 	// UseTx wraps the whole run in a transaction that is rolled back on the
-	// first row error; when false, row errors are logged to Stderr and
-	// seeding continues, falling back to one-row-at-a-time so a single bad
-	// row in a batch doesn't discard the rest of it.
+	// first row error; when false, row errors are logged and seeding
+	// continues, falling back to one-row-at-a-time so a single bad row in a
+	// batch doesn't discard the rest of it.
 	UseTx bool
-	// Stderr receives row-level error messages when UseTx is false. Defaults
-	// to os.Stderr when nil.
-	Stderr io.Writer
 	// BatchSize caps how many consecutive same-shape rows are combined into
 	// one multi-row INSERT. Defaults to defaultBatchSize when <= 0.
 	BatchSize int
+	// DryRun prints each batch's SQL and bound values to Stdout instead of
+	// executing it. No database connection or transaction is used, so
+	// database may be nil when DryRun is set.
+	DryRun bool
+	// Upsert builds each batch as an upsert (dialect.Dialect.UpsertClause)
+	// instead of a plain INSERT.
+	Upsert bool
+	// ConflictColumns identifies a conflicting row for Upsert on dialects
+	// that require an explicit conflict target (Postgres, SQLite).
+	ConflictColumns []string
+	// Logger receives row-level error messages (always) and progress detail
+	// (only at Info level, i.e. when the caller's handler is configured to
+	// show it - see the -verbose flag). Defaults to slog.Default() when nil.
+	Logger *slog.Logger
+	// Stdout receives dry-run SQL preview output. Defaults to os.Stdout.
+	Stdout io.Writer
 }
 
 func (o Options) batchSize() int {
@@ -44,32 +58,45 @@ func (o Options) batchSize() int {
 	return o.BatchSize
 }
 
-func (o Options) stderr() io.Writer {
-	if o.Stderr == nil {
-		return os.Stderr
+func (o Options) logger() *slog.Logger {
+	if o.Logger == nil {
+		return slog.Default()
 	}
-	return o.Stderr
+	return o.Logger
+}
+
+func (o Options) stdout() io.Writer {
+	if o.Stdout == nil {
+		return os.Stdout
+	}
+	return o.Stdout
 }
 
 // Run seeds database from the JSON file (or directory of *.db.json files)
 // at path, using dia to build dialect-appropriate SQL. ctx bounds the whole
 // operation, including the transaction (if any) and every statement.
 func Run(ctx context.Context, opts Options, dia dialect.Dialect, database *db.DB, path string) error {
-	var exec execer = database
-
+	var s sink
 	var tx *sql.Tx
-	if opts.UseTx {
-		var err error
-		tx, err = database.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("starting transaction: %w", err)
-		}
-		defer tx.Rollback()
-		exec = tx
-	}
 
-	cache := newStmtCache(exec)
-	defer cache.Close()
+	if opts.DryRun {
+		s = &dryRunSink{out: opts.stdout()}
+	} else {
+		var exec execer = database
+		if opts.UseTx {
+			var err error
+			tx, err = database.BeginTx(ctx, nil)
+			if err != nil {
+				return fmt.Errorf("starting transaction: %w", err)
+			}
+			defer tx.Rollback()
+			exec = tx
+			opts.logger().Info("transaction started")
+		}
+		cache := newStmtCache(exec)
+		defer cache.Close()
+		s = &dbSink{cache: cache}
+	}
 
 	files, err := collectFiles(path)
 	if err != nil {
@@ -77,20 +104,22 @@ func Run(ctx context.Context, opts Options, dia dialect.Dialect, database *db.DB
 	}
 
 	for _, file := range files {
-		if err := seedFile(ctx, opts, dia, cache, file); err != nil {
+		opts.logger().Info("seeding file", "file", file)
+		if err := seedFile(ctx, opts, dia, s, file); err != nil {
 			return err
 		}
 	}
 
-	if opts.UseTx {
+	if !opts.DryRun && opts.UseTx {
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("committing transaction: %w", err)
 		}
+		opts.logger().Info("transaction committed")
 	}
 	return nil
 }
 
-func seedFile(ctx context.Context, opts Options, dia dialect.Dialect, cache *stmtCache, file string) error {
+func seedFile(ctx context.Context, opts Options, dia dialect.Dialect, s sink, file string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -108,7 +137,7 @@ func seedFile(ctx context.Context, opts Options, dia dialect.Dialect, cache *stm
 			for _, obj := range d {
 				v, ok := obj.(map[string]any)
 				if !ok {
-					if err := opts.reportOrAbort(fmt.Errorf("unsupported type %T in table %q, expected object", obj, pair.Key)); err != nil {
+					if err := opts.reportOrAbort(pair.Key, fmt.Errorf("unsupported type %T in table %q, expected object", obj, pair.Key)); err != nil {
 						return err
 					}
 					continue
@@ -119,13 +148,13 @@ func seedFile(ctx context.Context, opts Options, dia dialect.Dialect, cache *stm
 			rows = []map[string]any{d}
 		default:
 			err := fmt.Errorf("unsupported type %T for table %q, values should be object or array of objects", d, pair.Key)
-			if err := opts.reportOrAbort(err); err != nil {
+			if err := opts.reportOrAbort(pair.Key, err); err != nil {
 				return err
 			}
 			continue
 		}
 
-		if err := insertRows(ctx, opts, dia, cache, pair.Key, rows); err != nil {
+		if err := insertRows(ctx, opts, dia, s, pair.Key, rows); err != nil {
 			return err
 		}
 	}
@@ -135,7 +164,7 @@ func seedFile(ctx context.Context, opts Options, dia dialect.Dialect, cache *stm
 // insertRows batches consecutive rows that share the same set of columns
 // (up to Options.batchSize) into single multi-row INSERTs, preserving the
 // original row order across batch boundaries.
-func insertRows(ctx context.Context, opts Options, dia dialect.Dialect, cache *stmtCache, table string, rows []map[string]any) error {
+func insertRows(ctx context.Context, opts Options, dia dialect.Dialect, s sink, table string, rows []map[string]any) error {
 	batchSize := opts.batchSize()
 
 	var pending []map[string]any
@@ -148,7 +177,7 @@ func insertRows(ctx context.Context, opts Options, dia dialect.Dialect, cache *s
 		batch := pending
 		pending = nil
 		pendingShape = ""
-		return flushBatch(ctx, opts, dia, cache, table, batch)
+		return flushBatch(ctx, opts, dia, s, table, batch)
 	}
 
 	for _, row := range rows {
@@ -170,34 +199,37 @@ func insertRows(ctx context.Context, opts Options, dia dialect.Dialect, cache *s
 // error message pinpoints the offending row - matching the row-level
 // granularity of a naive per-row implementation on the error path, without
 // paying its cost on the (overwhelmingly common) success path.
-func flushBatch(ctx context.Context, opts Options, dia dialect.Dialect, cache *stmtCache, table string, rows []map[string]any) error {
-	if err := insertBatch(ctx, dia, cache, table, rows); err != nil {
+func flushBatch(ctx context.Context, opts Options, dia dialect.Dialect, s sink, table string, rows []map[string]any) error {
+	if err := insertBatch(ctx, opts, dia, s, table, rows); err != nil {
 		if !opts.UseTx && len(rows) > 1 {
 			for _, row := range rows {
-				if err := insertBatch(ctx, dia, cache, table, []map[string]any{row}); err != nil {
-					if err := opts.reportOrAbort(err); err != nil {
+				if err := insertBatch(ctx, opts, dia, s, table, []map[string]any{row}); err != nil {
+					if err := opts.reportOrAbort(table, err); err != nil {
 						return err
 					}
 				}
 			}
 			return nil
 		}
-		return opts.reportOrAbort(err)
+		return opts.reportOrAbort(table, err)
 	}
+	opts.logger().Info("inserted batch", "table", table, "rows", len(rows))
 	return nil
 }
 
-func insertBatch(ctx context.Context, dia dialect.Dialect, cache *stmtCache, table string, rows []map[string]any) error {
-	query, values, err := sqlbuild.BuildBatchInsert(dia, table, rows)
+func insertBatch(ctx context.Context, opts Options, dia dialect.Dialect, s sink, table string, rows []map[string]any) error {
+	var query string
+	var values []any
+	var err error
+	if opts.Upsert {
+		query, values, err = sqlbuild.BuildBatchUpsert(dia, table, rows, opts.ConflictColumns)
+	} else {
+		query, values, err = sqlbuild.BuildBatchInsert(dia, table, rows)
+	}
 	if err != nil {
 		return err
 	}
-	stmt, err := cache.prepare(ctx, query)
-	if err != nil {
-		return err
-	}
-	_, err = stmt.ExecContext(ctx, values...)
-	return err
+	return s.Insert(ctx, query, values)
 }
 
 // columnShape returns a key identifying a row's set of column names,
@@ -215,10 +247,10 @@ func columnShape(row map[string]any) string {
 // reportOrAbort implements the tool's error policy: without a transaction,
 // row errors are logged and seeding continues; with a transaction, any row
 // error aborts the whole run so it can be rolled back.
-func (o Options) reportOrAbort(err error) error {
+func (o Options) reportOrAbort(table string, err error) error {
 	if o.UseTx {
 		return err
 	}
-	fmt.Fprintf(o.stderr(), "error: %s\n", err.Error())
+	o.logger().Error("row insert failed", "table", table, "error", err)
 	return nil
 }
