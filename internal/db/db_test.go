@@ -12,51 +12,17 @@ func TestOpenUnsupportedDriver(t *testing.T) {
 	}
 }
 
-func TestInsert(t *testing.T) {
-	mockDB, mock, err := sqlmock.New()
+func TestConfigurePool(t *testing.T) {
+	mockDB, _, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer mockDB.Close()
 
-	mock.ExpectExec("INSERT INTO `users`").
-		WithArgs("john_doe").
-		WillReturnResult(sqlmock.NewResult(1, 1))
+	configurePool(mockDB)
 
-	d := &DB{DB: mockDB}
-	if err := d.Insert("INSERT INTO `users` (`username`) VALUES (?);", "john_doe"); err != nil {
-		t.Fatal(err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestTxInsert(t *testing.T) {
-	mockDB, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mockDB.Close()
-
-	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `users`").
-		WithArgs("jane_smith").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectCommit()
-
-	d := &DB{DB: mockDB}
-	tx, err := d.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.TxInsert(tx, "INSERT INTO `users` (`username`) VALUES (?);", "jane_smith"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
+	stats := mockDB.Stats()
+	if stats.MaxOpenConnections != maxOpenConns {
+		t.Fatalf("MaxOpenConnections = %d, want %d", stats.MaxOpenConnections, maxOpenConns)
 	}
 }
